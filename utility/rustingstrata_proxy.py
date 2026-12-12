@@ -731,6 +731,84 @@ class RewriteProxyHandler(BaseHTTPRequestHandler):
     rbufsize = 1024 * 1024
     wbufsize = 256 * 1024
 
+    # ── CORS ──────────────────────────────────────────────────────────────────
+    # Mobile/web clients (e.g. Chatbox on Android) run in WebView contexts and
+    # send CORS preflights (OPTIONS) before POST /v1/chat/completions. Answer
+    # preflights here — the backend never sees them and wouldn't answer them
+    # anyway. Origin is echoed rather than '*': a wildcard is rejected when the
+    # request carries credentials/Authorization, and echoing keeps the auth
+    # header usable by any client origin. Browsers still enforce same-origin
+    # for non-browser clients, and API-key auth is unchanged.
+    CORS_HEADERS = {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": (
+            "Authorization, Content-Type, X-Api-Key, x-api-key, "
+            "Accept, Origin"
+        ),
+        "Access-Control-Max-Age": "86400",
+    }
+
+    def _cors_headers(self):
+        origin = self.headers.get("Origin")
+        headers = dict(self.CORS_HEADERS)
+        if origin:
+            # Echo the requesting origin; required when credentials are sent.
+            headers["Access-Control-Allow-Origin"] = origin
+            headers["Vary"] = "Origin"
+        return headers
+
+    def _is_sse_response(self) -> bool:
+        """True when the response we're about to write is a streaming SSE body.
+
+        SSE needs special connection handling: no Content-Length framing and
+        no keep-alive reuse — some clients (e.g. mobile WebView apps) choke on
+        a kept-alive SSE connection and drop it immediately.
+        """
+        ctype = ""
+        try:
+            ctype = (self._pending_content_type or "").lower()
+        except AttributeError:
+            pass
+        if not ctype:
+            ctype = (self.headers.get("Accept") or "").lower()
+        return "text/event-stream" in ctype
+
+    def _write_stream_headers(self, status, extra_headers=None):
+        """Send response headers for an SSE stream.
+
+        Disables HTTP keep-alive for the connection: the SSE loop below writes
+        chunks without Content-Length, and a persistent connection with an
+        undetermined length confuses some clients (they see 'chunked-ish' data
+        with no framing and hang up). 'Connection: close' + HTTP/1.0-style
+        termination is the safest framing for SSE through a proxy.
+        """
+        self.send_response(status)
+        self.send_header("Content-Type", self._pending_content_type
+                         or "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
+        for k, v in self._cors_headers().items():
+            self.send_header(k, v)
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+    def do_OPTIONS(self):
+        # CORS preflight — answered locally, never forwarded, never auth-gated
+        # (preflights by spec never carry credentials; the real request that
+        # follows does).
+        try:
+            self.send_response(204)
+            for k, v in self._cors_headers().items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            _log(f"{self.address_string()} - CORS preflight OK for {self.path}")
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
     def _forward_headers(self):
         skip = HOP_BY_HOP | {"host", "content-length", "accept-encoding"}
         fwd = {k: v for k, v in self.headers.items() if k.lower() not in skip}
@@ -847,6 +925,8 @@ class RewriteProxyHandler(BaseHTTPRequestHandler):
         try:
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            for k, v in self._cors_headers().items():
+                self.send_header(k, v)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -858,6 +938,8 @@ class RewriteProxyHandler(BaseHTTPRequestHandler):
         try:
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
+            for k, v in self._cors_headers().items():
+                self.send_header(k, v)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -1260,17 +1342,33 @@ class RewriteProxyHandler(BaseHTTPRequestHandler):
                     self.send_response(status)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(body)))
+                    for k, v in self._cors_headers().items():
+                        self.send_header(k, v)
                     self.end_headers()
                     self.wfile.write(body)
                     self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     _log(f"{rid} client gone before final body; aborting upstream")
             else:
-                self.send_response(response.status)
-                for k, v in response.getheaders():
-                    if k.lower() not in HOP_BY_HOP and k.lower() != "content-length":
+                # Remember the upstream content type so _is_sse_response() can
+                # decide on connection handling below.
+                self._pending_content_type = response.headers.get("Content-Type", "")
+                if self._is_sse_response():
+                    # SSE stream: write headers with Connection: close so the
+                    # client doesn't try to reuse a connection whose body has
+                    # no Content-Length framing (some WebView clients hang up
+                    # immediately otherwise). Also flag the handler so the
+                    # socket is actually closed after the stream ends.
+                    self._write_stream_headers(response.status)
+                    self.close_connection = True
+                else:
+                    self.send_response(response.status)
+                    for k, v in response.getheaders():
+                        if k.lower() not in HOP_BY_HOP and k.lower() != "content-length":
+                            self.send_header(k, v)
+                    for k, v in self._cors_headers().items():
                         self.send_header(k, v)
-                self.end_headers()
+                    self.end_headers()
 
             if forced_stream:
                 pass
@@ -1487,6 +1585,8 @@ class RewriteProxyHandler(BaseHTTPRequestHandler):
             payload = json.dumps(_health_payload()).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
+            for k, v in self._cors_headers().items():
+                self.send_header(k, v)
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
@@ -1502,6 +1602,8 @@ class RewriteProxyHandler(BaseHTTPRequestHandler):
                 for k, v in response.getheaders():
                     if k.lower() not in HOP_BY_HOP and k.lower() != "content-length":
                         self.send_header(k, v)
+                for k, v in self._cors_headers().items():
+                    self.send_header(k, v)
                 self.end_headers()
                 self.wfile.write(response.read())
         except urllib.error.HTTPError as e:

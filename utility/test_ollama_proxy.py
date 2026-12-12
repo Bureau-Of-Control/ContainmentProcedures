@@ -18,6 +18,8 @@ Covers every scenario that was previously debugged by hand:
   - Chunked TE → 411; invalid Content-Length → 400
   - GET passthrough (/api/tags); non-JSON body forwarded untouched
   - Permanent 4xx from upstream forwarded with real status (no retry)
+  - CORS preflight (OPTIONS → 204, origin echoed, not auth-gated, not forwarded)
+  - SSE streams sent with Connection: close + CORS headers (mobile WebView fix)
 
 Run:  python3 test_ollama_proxy.py [-v]
 No third-party packages required — stdlib unittest only.
@@ -74,6 +76,17 @@ def http_get(url: str, timeout: float = 10) -> tuple[int, dict, bytes]:
     """GET and return (status, headers_dict, body_bytes)."""
     try:
         with urllib.request.urlopen(url, timeout=timeout) as r:
+            return r.status, dict(r.headers), r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers), e.read()
+
+
+def http_options(url: str, headers: dict | None = None,
+                 timeout: float = 10) -> tuple[int, dict, bytes]:
+    """OPTIONS and return (status, headers_dict, body_bytes)."""
+    req = urllib.request.Request(url, headers=headers or {}, method="OPTIONS")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, dict(r.headers), r.read()
     except urllib.error.HTTPError as e:
         return e.code, dict(e.headers), e.read()
@@ -2279,6 +2292,147 @@ class AuthIntegrationTests(ProxyIntegrationBase):
         self.assertNotIn(self.PW, argv_str, "password leaked into /_status/data argv")
         self.assertTrue(cli.get("password_set") is True)
         self.assertEqual(cli.get("auth_user"), "proxy")
+
+
+# ===================================================================
+# CORS preflight + SSE connection handling
+#
+#     Mobile WebView clients (e.g. Chatbox on Android) send a CORS
+#     preflight (OPTIONS) before POST /v1/chat/completions, and some
+#     choke on a keep-alive SSE connection with no Content-Length
+#     framing. The proxy must (a) answer OPTIONS locally with proper
+#     CORS headers and (b) close the connection after an SSE stream.
+# ===================================================================
+
+class CorsPreflightTests(ProxyIntegrationBase):
+    """OPTIONS preflight must be answered locally, never forwarded or gated."""
+
+    def test_options_preflight_returns_204_with_cors_headers(self):
+        self._start_proxy()
+        status, hdrs, body = http_options(
+            f"{self.proxy_url}/v1/chat/completions",
+            headers={
+                "Origin": "capacitor://localhost",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "authorization,content-type",
+            },
+        )
+        self.assertEqual(status, 204)
+        # Origin echoed back (wildcard rejected when credentials are sent).
+        self.assertEqual(hdrs.get("Access-Control-Allow-Origin"),
+                         "capacitor://localhost")
+        methods = hdrs.get("Access-Control-Allow-Methods", "")
+        self.assertIn("POST", methods)
+        self.assertIn("OPTIONS", methods)
+        allow_headers = hdrs.get("Access-Control-Allow-Headers", "").lower()
+        self.assertIn("authorization", allow_headers)
+        self.assertIn("content-type", allow_headers)
+        # Body must be empty for 204.
+        self.assertEqual(body, b"")
+
+    def test_options_not_forwarded_to_backend_and_not_auth_gated(self):
+        """Preflight never carries credentials, so it must not 401 even with auth on."""
+        self.extra_args = ["--password", "s3cr3t"]
+        self._start_proxy()
+        status, _, _ = http_options(
+            f"{self.proxy_url}/v1/chat/completions",
+            headers={"Origin": "http://example.com"},
+        )
+        self.assertEqual(status, 204)
+        # The fake backend must NOT have seen an OPTIONS request.
+        methods_seen = {r["method"] for r in self.fake.requests}
+        self.assertNotIn("OPTIONS", methods_seen)
+
+    def test_options_without_origin_still_204(self):
+        self._start_proxy()
+        status, hdrs, _ = http_options(f"{self.proxy_url}/v1/chat/completions")
+        self.assertEqual(status, 204)
+        # Without Origin header, fall back to the wildcard default.
+        self.assertEqual(hdrs.get("Access-Control-Allow-Origin"), "*")
+
+    def test_json_responses_carry_cors_headers(self):
+        """Regular (non-stream) responses must also carry CORS headers."""
+        self._start_proxy()
+        status, hdrs, _ = http_get(f"{self.proxy_url}/_health")
+        self.assertEqual(status, 200)
+        # No Origin sent → wildcard default expected.
+        self.assertEqual(hdrs.get("Access-Control-Allow-Origin"), "*")
+
+    def test_json_response_echoes_origin_when_sent(self):
+        self._start_proxy()
+        req = urllib.request.Request(
+            f"{self.proxy_url}/_health",
+            headers={"Origin": "http://192.168.10.19"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(r.headers.get("Access-Control-Allow-Origin"),
+                             "http://192.168.10.19")
+            self.assertEqual(r.headers.get("Vary"), "Origin")
+
+
+class SseConnectionHandlingTests(ProxyIntegrationBase):
+    """SSE streams must be sent with Connection: close, not keep-alive."""
+
+    def test_sse_response_has_connection_close(self):
+        chunks = [
+            json.dumps({"choices": [{"delta": {"content": "a"}}]}),
+            json.dumps({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+        ]
+
+        def handler(h, method, path, body, n):
+            resp = sse_chunks(*chunks)
+            h.send_response(200)
+            h.send_header("Content-Type", "text/event-stream")
+            h.end_headers()
+            h.wfile.write(resp)
+            h.wfile.flush()
+
+        self.fake.on_request = handler
+        self._start_proxy()
+
+        body = json.dumps({"model": "m", "stream": True, "messages": []}).encode()
+        status, hdrs, resp_body = http_post(f"{self.proxy_url}/v1/chat/completions", body)
+        self.assertEqual(status, 200)
+        # The fix: SSE responses must declare Connection: close so WebView
+        # clients don't hang up on an unframed keep-alive connection.
+        self.assertEqual(hdrs.get("Connection", "").lower(), "close")
+        self.assertIn("text/event-stream", hdrs.get("Content-Type", ""))
+        # Stream content still delivered intact.
+        text = resp_body.decode("utf-8")
+        self.assertIn("[DONE]", text)
+        self.assertIn("a", text)
+
+    def test_sse_response_carries_cors_headers(self):
+        def handler(h, method, path, body, n):
+            resp = sse_chunks(json.dumps({"choices": [{"delta": {"content": "x"}}]}))
+            h.send_response(200)
+            h.send_header("Content-Type", "text/event-stream")
+            h.end_headers()
+            h.wfile.write(resp)
+            h.wfile.flush()
+
+        self.fake.on_request = handler
+        self._start_proxy()
+
+        body = json.dumps({"model": "m", "stream": True, "messages": []}).encode()
+        status, hdrs, _ = http_post(
+            f"{self.proxy_url}/v1/chat/completions", body,
+            headers={"Origin": "capacitor://localhost"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(hdrs.get("Access-Control-Allow-Origin"),
+                         "capacitor://localhost")
+        self.assertEqual(hdrs.get("Cache-Control"), "no-cache")
+
+    def test_non_sse_response_keeps_keepalive(self):
+        """Non-streaming JSON responses must NOT get Connection: close."""
+        self._start_proxy()
+        # Default fake backend returns application/json for non-chat paths.
+        status, hdrs, _ = http_get(f"{self.proxy_url}/v1/models")
+        self.assertEqual(status, 200)
+        conn = hdrs.get("Connection", "").lower()
+        self.assertNotEqual(conn, "close")
 
 
 # ===================================================================
