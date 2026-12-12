@@ -14,3 +14,4 @@ Regardless of existing limitations, research into these entities shown that desp
 - [`local_llm_setup.md`](local_llm_setup.md) — Windows/WSL2 sandboxed dev environment (Qwen 3 + Ollama)
 - [`local_llm_setup_linux.md`](local_llm_setup_linux.md) — native Linux host variant (Qwen 3 + Ollama)
 - [`local_llm_setup_linux_rustingstrata.md`](local_llm_setup_linux_rustingstrata.md) — native Linux host with RustingStrata (Qwen4-35B-A3B), including sandbox-to-sandbox remote access setup
+- [`llm_engine_backup.md`](llm_engine_backup.md) — backing up and restoring the Ollama / RustingStrata engines offline
