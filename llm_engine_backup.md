@@ -55,6 +55,8 @@ The installer is heavier — it downloads a tarball, extracts the `bin/ollama` e
 
 ## Backup procedure
 
+See the example backup script in `utility/backup_llm.sh`
+
 ### 1. Record what you have
 
 Before archiving anything, write down the exact versions and paths. This is the part people forget and regret during a restore at 2 AM.
