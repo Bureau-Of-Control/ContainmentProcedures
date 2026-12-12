@@ -1,3 +1,5 @@
+[![Strata Proxy Test](https://github.com/Bureau-Of-Control/ContainmentProcedures/actions/workflows/test-strata.yml/badge.svg)](https://github.com/Bureau-Of-Control/ContainmentProcedures/actions/workflows/test-strata.yml)
+
 # rustingstrata_proxy.py — VS Code BYOM payload proxy for local RustingStrata
 
 A single-file Python 3 proxy (stdlib only, no dependencies) that sits between
