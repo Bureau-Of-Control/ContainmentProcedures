@@ -1206,10 +1206,14 @@ class ClientDisconnectMidStreamTests(ProxyIntegrationBase):
         # Give the proxy time to detect and log
         time.sleep(1.5)
         log = self.read_proxy_log()
-        # One of these markers should appear (depending on where disconnect was detected)
+        # The disconnect can be caught at whichever streaming write happens to
+        # be in flight when the socket closes (blank-line passthrough, a data
+        # chunk, or a keep-alive ping), so accept any of the abort markers the
+        # proxy emits on those paths.
         self.assertTrue(
             "client disconnected mid-stream" in log
             or "client gone during keep-alive" in log
+            or "client gone on blank-line passthrough" in log
             or "aborting upstream to free the Ollama slot" in log,
             f"expected disconnect-abort marker in log:\n{log}"
         )
