@@ -1,0 +1,26 @@
+{
+    "name": "Qwen4 LLM Host (RustingStrata)",
+    "vendor": "customendpoint",
+    "apiKey": "${input:chat.lm.secret.-6b58fa7e}",
+    "apiType": "chat-completions",
+    "models": [
+        {
+            "id": "qwen4-nothink",
+            "name": "Qwen4 35B - No thinking (log triage, quick patches)",
+            "url": "http://192.168.10.10:8085",
+            "toolCalling": true,
+            "vision": false,
+            "maxInputTokens": 122000,
+            "maxOutputTokens": 6000
+        },
+        {
+            "id": "qwen4-think",
+            "name": "Qwen4 35B - Deep thinking (analysis, architecture)",
+            "url": "http://192.168.10.10:8085",
+            "toolCalling": true,
+            "vision": false,
+            "maxInputTokens": 96000,
+            "maxOutputTokens": 32000
+        }
+    ]
+}
