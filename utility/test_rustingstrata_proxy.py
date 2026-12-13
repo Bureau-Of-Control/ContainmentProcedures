@@ -2,8 +2,9 @@
 """Comprehensive unit + integration tests for rustingstrata_proxy.py.
 
 Covers every scenario that was previously debugged by hand:
-  - Model rewrite & preset directives (-think, -nothink, --default-preset)
+  - Model rewrite & preset directives (-think, -nothink, -think-<level>, --default-preset)
   - Full preset parameter injection (temperature, top_p, top_k, penalties, effort)
+  - Effort-level suffix overrides reasoning_effort only (e.g. -think-high -> "high")
   - Windows tool filtering (strip powershell/cmd/win32; drop empty tools + dangling tool_choice)
   - Forced-streaming reassembly (stream=false → true upstream; SSE → single chat.completion JSON)
   - Streaming passthrough (line-by-line flush)
@@ -346,29 +347,61 @@ class PresetDirectiveTests(unittest.TestCase):
     """Direct tests of rustingstrata_proxy.preset_directive()."""
 
     def test_think(self):
-        self.assertEqual(rustingstrata_proxy.preset_directive("qwen4-think"), "think")
+        self.assertEqual(
+            rustingstrata_proxy.preset_directive("qwen4-think"), ("think", None))
 
     def test_nothink(self):
-        self.assertEqual(rustingstrata_proxy.preset_directive("qwen4-nothink"), "nothink")
+        self.assertEqual(
+            rustingstrata_proxy.preset_directive("qwen4-nothink"), ("nothink", None))
+
+    def test_think_with_effort_levels(self):
+        self.assertEqual(
+            rustingstrata_proxy.preset_directive("qwen4-think-high"), ("think", "high"))
+        self.assertEqual(
+            rustingstrata_proxy.preset_directive("qwen4-think-low"), ("think", "low"))
+        self.assertEqual(
+            rustingstrata_proxy.preset_directive("qwen4-think-medium"), ("think", "medium"))
+        self.assertEqual(
+            rustingstrata_proxy.preset_directive("qwen4-think-none"), ("think", "none"))
+        self.assertEqual(
+            rustingstrata_proxy.preset_directive("qwen4-think-max"), ("think", "max"))
+
+    def test_nothink_with_effort_levels(self):
+        self.assertEqual(
+            rustingstrata_proxy.preset_directive("qwen4-nothink-high"), ("nothink", "high"))
 
     def test_underscore_variant(self):
-        self.assertEqual(rustingstrata_proxy.preset_directive("model_think"), "think")
+        self.assertEqual(
+            rustingstrata_proxy.preset_directive("model_think"), ("think", None))
+        self.assertEqual(
+            rustingstrata_proxy.preset_directive("model_think_high"), ("think", "high"))
 
     def test_case_insensitive(self):
-        self.assertEqual(rustingstrata_proxy.preset_directive("MODEL-THINK"), "think")
-        self.assertEqual(rustingstrata_proxy.preset_directive("Model-NoThink"), "nothink")
+        self.assertEqual(
+            rustingstrata_proxy.preset_directive("MODEL-THINK"), ("think", None))
+        self.assertEqual(
+            rustingstrata_proxy.preset_directive("Model-NoThink"), ("nothink", None))
+        self.assertEqual(
+            rustingstrata_proxy.preset_directive("QWEN4-THINK-HIGH"), ("think", "high"))
 
     def test_plain_model_no_directive(self):
-        self.assertIsNone(rustingstrata_proxy.preset_directive("qwen4-35b-a3b"))
+        self.assertEqual(
+            rustingstrata_proxy.preset_directive("qwen4-35b-a3b"), (None, None))
 
     def test_non_matching_suffix(self):
         # "thinking" does not match "think" (word boundary)
-        self.assertIsNone(rustingstrata_proxy.preset_directive("model-thinking"))
+        self.assertEqual(
+            rustingstrata_proxy.preset_directive("model-thinking"), (None, None))
         # Directive must be at the END of the string
-        self.assertIsNone(rustingstrata_proxy.preset_directive("think-model"))
+        self.assertEqual(
+            rustingstrata_proxy.preset_directive("think-model"), (None, None))
+        # Unknown effort level after preset does not match
+        self.assertEqual(
+            rustingstrata_proxy.preset_directive("qwen4-think-xxl"), (None, None))
 
     def test_non_string_input(self):
-        self.assertIsNone(rustingstrata_proxy.preset_directive(12345))
+        self.assertEqual(
+            rustingstrata_proxy.preset_directive(12345), (None, None))
 
     def test_presets_dict_has_expected_keys(self):
         self.assertIn("think", rustingstrata_proxy.PRESETS)
@@ -611,6 +644,63 @@ class ModelRewriteTests(ProxyIntegrationBase):
         # Preset values (think: temp=1.0, top_p=0.95) override client values
         self.assertEqual(fwd_payload.get("temperature"), 1.0)
         self.assertEqual(fwd_payload.get("top_p"), 0.95)
+
+    def test_think_high_overrides_effort_only(self):
+        """-think-high applies the think preset but with reasoning_effort=high."""
+        self._start_proxy()
+        body = json.dumps({"model": "qwen4-think-high", "messages": []}).encode()
+        status, _, _ = http_post(f"{self.proxy_url}/v1/chat/completions", body)
+        self.assertEqual(status, 200)
+
+        fwd_payload = json.loads(self.fake.last_request()["body"])
+        self.assertEqual(fwd_payload["model"], "test-model")
+        # Effort comes from the ID directive...
+        self.assertEqual(fwd_payload.get("reasoning_effort"), "high")
+        # ...while the rest of the think preset still applies
+        self.assertEqual(fwd_payload.get("temperature"), 1.0)
+        self.assertEqual(fwd_payload.get("top_p"), 0.95)
+        self.assertEqual(fwd_payload.get("top_k"), 20)
+        self.assertEqual(fwd_payload.get("presence_penalty"), 0.0)
+        self.assertEqual(fwd_payload.get("repetition_penalty"), 1.0)
+
+    def test_think_low_overrides_effort_only(self):
+        """-think-low applies the think preset but with reasoning_effort=low."""
+        self._start_proxy()
+        body = json.dumps({"model": "qwen4-think-low", "messages": []}).encode()
+        status, _, _ = http_post(f"{self.proxy_url}/v1/chat/completions", body)
+        self.assertEqual(status, 200)
+
+        fwd_payload = json.loads(self.fake.last_request()["body"])
+        self.assertEqual(fwd_payload.get("reasoning_effort"), "low")
+        self.assertEqual(fwd_payload.get("temperature"), 1.0)
+        self.assertEqual(fwd_payload.get("top_p"), 0.95)
+
+    def test_effort_override_beats_default_preset(self):
+        """Explicit effort in ID wins over --default-preset's reasoning_effort."""
+        self.extra_args = ["--default-preset", "think"]
+        self._start_proxy()
+        body = json.dumps({"model": "qwen4-nothink-high", "messages": []}).encode()
+        status, _, _ = http_post(f"{self.proxy_url}/v1/chat/completions", body)
+        self.assertEqual(status, 200)
+
+        fwd_payload = json.loads(self.fake.last_request()["body"])
+        # nothink preset sampling params, but effort overridden to high
+        self.assertEqual(fwd_payload.get("reasoning_effort"), "high")
+        self.assertEqual(fwd_payload.get("temperature"), 0.7)
+        self.assertEqual(fwd_payload.get("presence_penalty"), 1.5)
+
+    def test_unknown_effort_falls_back_to_default_preset(self):
+        """Unrecognised effort suffix -> no directive -> --default-preset."""
+        self.extra_args = ["--default-preset", "think"]
+        self._start_proxy()
+        body = json.dumps({"model": "qwen4-think-ultra", "messages": []}).encode()
+        status, _, _ = http_post(f"{self.proxy_url}/v1/chat/completions", body)
+        self.assertEqual(status, 200)
+
+        fwd_payload = json.loads(self.fake.last_request()["body"])
+        # No directive matched → default preset "think" with its own effort
+        self.assertEqual(fwd_payload.get("reasoning_effort"), "medium")
+        self.assertEqual(fwd_payload.get("temperature"), 1.0)
 
 
 # ===================================================================

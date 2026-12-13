@@ -25,7 +25,8 @@ VS Code (BYOM)  ──►  rustingstrata_proxy.py :8085  ──►  RustingStrat
   RustingStrata accepts a full set of sampling parameters. The proxy decodes a
   preset name from the entry id and injects the complete parameter set —
   temperature, top_p, top_k, presence_penalty, repetition_penalty, and
-  reasoning_effort — in one shot.
+  reasoning_effort — in one shot. An optional trailing effort level
+  (`-think-high`) overrides just the preset's `reasoning_effort`.
 - **Long thinking used to kill requests.** With a single generation slot, a long
   generation holds the slot; non-streaming replies stay silent in the *header*
   phase while the model thinks, which tripped socket timeouts and starved queued
@@ -125,10 +126,17 @@ full sampling parameter set from the `PRESETS` dict:
 |-----------------|--------|---------------------|
 | `-think` | `think` | `reasoning_effort=medium`, `temperature=1.0`, `top_p=0.95`, `top_k=20`, `presence_penalty=0.0`, `repetition_penalty=1.0` |
 | `-nothink` | `nothink` | `reasoning_effort=none`, `temperature=0.7`, `top_p=0.80`, `top_k=20`, `presence_penalty=1.5`, `repetition_penalty=1.0` |
+| `-think-<level>` | `think` | Full `think` preset, but `reasoning_effort=<level>` instead of `medium` |
+| `-nothink-<level>` | `nothink` | Full `nothink` preset, but `reasoning_effort=<level>` instead of `none` |
+
+`<level>` is one of `none`, `low`, `medium`, `high`, `max` (case-insensitive).
 
 Example: a BYOM entry with id `qwen4-think` → request rewritten to
-`model=qwen4-35b-a3b` with the full `think` preset applied. No directive →
-`--default-preset` (defaults to `nothink`).
+`model=qwen4-35b-a3b` with the full `think` preset applied
+(`reasoning_effort=medium`). An id like `qwen4-think-high` applies the same
+`think` preset (temperature, top_p, top_k, penalties) but overrides only
+`reasoning_effort` to `high`. No directive → `--default-preset` (defaults to
+`nothink`).
 
 ### Adding new presets
 
@@ -167,6 +175,9 @@ PRESETS: dict[str, dict] = {
 
 The regex is built dynamically from the dict keys, so any new key is
 automatically recognised as a valid directive suffix (e.g. `qwen4-creative`).
+An optional trailing effort level (`none|low|medium|high|max`) can be appended
+to any recognised directive (`qwen4-creative-high`) to override only that
+preset's `reasoning_effort`; the rest of the preset's parameters still apply.
 
 ### Preset precedence
 
@@ -431,7 +442,9 @@ Register two entries pointing at the proxy:
 
 The proxy decodes the preset from the ID suffix and injects the full parameter
 set. The `model` field in the BYOM entry is irrelevant — it's always rewritten
-to `--model`.
+to `--model`. To change only the thinking depth, append an effort level to the
+ID (e.g. `qwen4-think-high`, `qwen4-think-low`, `qwen4-nothink-high`): the
+preset's sampling parameters still apply, only `reasoning_effort` changes.
 
 ## Notes & limitations
 

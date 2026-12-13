@@ -11,8 +11,16 @@ Presets: VS Code BYOM sends the entry "id" as the request "model", so the
 ID itself carries a preset name that the proxy decodes into a full set of
 sampling parameters (temperature, top_p, top_k, penalties, reasoning_effort):
 
-    qwen4-think      -> "think" preset (reasoning enabled, Unsloth-tuned)
-    qwen4-nothink    -> "nothink" preset (no reasoning, Unsloth-tuned)
+    qwen4-think          -> "think" preset (reasoning_effort "medium")
+    qwen4-think-high     -> "think" preset with reasoning_effort "high"
+    qwen4-nothink        -> "nothink" preset (no reasoning, Unsloth-tuned)
+
+A trailing effort level (-none/-low/-medium/-high/-max) on a preset name
+overrides just the reasoning_effort of that preset; all other preset
+parameters still apply:
+
+    qwen4-think-low      -> think preset, reasoning_effort "low"
+    qwen4-think-max      -> think preset, reasoning_effort "max"
 
 The presets are hardcoded below (PRESETS dict) and can be overridden via
 CLI flags for individual parameters. Defaults come from bench results:
@@ -165,16 +173,24 @@ WINDOWS_TOOL_PATTERNS = re.compile(
 )
 
 # Preset directives encoded into the BYOM model ID. The proxy matches the
-# trailing token after the last hyphen/underscore against PRESETS keys.
+# trailing token(s) after the last hyphens/underscores against PRESETS keys,
+# optionally followed by an effort level that overrides only the preset's
+# reasoning_effort (all other preset parameters still apply).
 # Examples:
-#   qwen4-think      -> "think" preset
-#   qwen4-nothink    -> "nothink" preset
-#   qwen4-think-high -> "think" (first match wins; future: per-level presets)
+#   qwen4-think          -> "think" preset (reasoning_effort "medium")
+#   qwen4-nothink        -> "nothink" preset (reasoning_effort "none")
+#   qwen4-think-high     -> "think" preset with reasoning_effort "high"
+#   qwen4-think-low      -> "think" preset with reasoning_effort "low"
 PRESET_DIRECTIVE = re.compile(
-    r"[-_](" + "|".join(re.escape(k) for k in PRESETS) + r")$", re.IGNORECASE
+    r"[-_](" + "|".join(re.escape(k) for k in PRESETS) + r")"
+    r"(?:[-_](none|low|medium|high|max))?$",
+    re.IGNORECASE,
 )
 
 VALID_PRESETS = tuple(PRESETS.keys())
+
+# Reasoning-effort levels accepted as a trailing directive on a preset name.
+VALID_EFFORTS = ("none", "low", "medium", "high", "max")
 
 DEFAULT_AUTH_USER = "proxy"
 
@@ -340,11 +356,16 @@ def _health_payload():
 
 
 def preset_directive(model_id):
-    """Decode a preset name from a BYOM model ID, or None."""
+    """Decode (preset_name, effort) from a BYOM model ID, or (None, None).
+
+    `preset_name` is the matched preset key (lowercased); `effort` is the
+    trailing effort level (lowercased) if one was given, else None (the
+    preset's own reasoning_effort applies).
+    """
     m = PRESET_DIRECTIVE.search(str(model_id))
     if not m:
-        return None
-    return m.group(1).lower()
+        return None, None
+    return m.group(1).lower(), (m.group(2).lower() if m.group(2) else None)
 
 
 def parse_args():
@@ -1258,19 +1279,28 @@ class RewriteProxyHandler(BaseHTTPRequestHandler):
         try:
             payload = json.loads(post_data.decode("utf-8"))
             if isinstance(payload, dict):
-                # Decode preset from the BYOM model ID
+                # Decode preset (and optional effort override) from the BYOM
+                # model ID. An explicit effort level in the ID (e.g.
+                # qwen4-think-high) overrides only the preset's
+                # reasoning_effort; other preset params still apply.
                 requested = payload.get("model")
                 preset_name = None
+                effort = None
                 if isinstance(requested, str):
-                    preset_name = preset_directive(requested) or self.default_preset
+                    preset_name, effort = preset_directive(requested)
+                    if preset_name is None:
+                        preset_name = self.default_preset
 
                 # Apply preset parameters (override client values)
                 if preset_name and preset_name in PRESETS:
-                    preset = PRESETS[preset_name]
+                    preset = dict(PRESETS[preset_name])
+                    if effort:
+                        preset["reasoning_effort"] = effort
                     for key, val in preset.items():
                         payload[key] = val
-                    _log(f"preset '{preset_name}' applied: "
-                         f"{json.dumps(preset)}")
+                    _log(f"preset '{preset_name}' applied"
+                         + (f" with effort override '{effort}'" if effort else "")
+                         + f": {json.dumps(preset)}")
                 else:
                     _log(f"no preset matched for {requested!r}; using defaults")
 

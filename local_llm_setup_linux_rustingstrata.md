@@ -298,6 +298,8 @@ What the proxy (`rustingstrata_proxy.py`, stdlib-only Python 3) does:
    | `think` | medium | 1.0 | 0.95 | 20 | 0.0 | 1.0 | 8.5/10 C++, deep analysis |
    | `nothink` | none | 0.7 | 0.80 | 20 | 1.5 | 1.0 | 8.5/10 both tasks, ~160 tok/s |
 
+   An optional trailing effort level can be appended to any preset ID (`-think-none|low|medium|high|max`, likewise `-nothink-<level>`). It overrides **only** `reasoning_effort`; every other preset parameter still applies. So `qwen4-think` keeps the preset default `reasoning_effort=medium`, while `qwen4-think-high` injects the same `think` sampling parameters but with `reasoning_effort=high`.
+
 3. **Robustness for long thinking phases.** RustingStrata serves a single generation slot; the proxy is built around keeping long silent reasoning phases alive against socket timeouts and client aborts.
 4. **Optionally strips Windows-native tools** (`--filter-windows-tools`) so a Linux-sandboxed model never sees PowerShell tool definitions.
 5. **Optional shared-secret authentication** (`--password`, `--auth-user`) — this is the knob that makes LAN exposure from an external sandboxed dev environment acceptable; see Phase 10.
@@ -537,13 +539,56 @@ Identical except for the URL — point it at the LLM host's LAN address and the 
 }
 ```
 
-**Understanding the model IDs.** The `"id"` values are not real engine model names — they're preset directives decoded by the proxy. Both entries hit the same underlying model (`qwen4-35b-a3b`), because the proxy rewrites every request's `model` field anyway. `qwen4-nothink` → `nothink` preset (no hidden reasoning; fast, cheap, ideal for triage); `qwen4-think` → `think` preset (reasoning enabled, Unsloth-tuned). Any ID without a recognized directive falls through to `--default-preset` (the launcher sets `think`).
+**Understanding the model IDs.** The `"id"` values are not real engine model names — they're preset directives decoded by the proxy. Both entries hit the same underlying model (`qwen4-35b-a3b`), because the proxy rewrites every request's `model` field anyway. `qwen4-nothink` → `nothink` preset (no hidden reasoning; fast, cheap, ideal for triage); `qwen4-think` → `think` preset (reasoning enabled, Unsloth-tuned, `reasoning_effort=medium`). Any ID without a recognized directive falls through to `--default-preset` (the launcher sets `think`).
+
+To change just the thinking depth without touching the tuning, append an effort level to an ID: `qwen4-think-high` (max depth), `qwen4-think-low` (lighter reasoning), `qwen4-think-none`, or the matching `-nothink-<level>` forms. Valid levels: `none`, `low`, `medium`, `high`, `max`. Registering e.g. an extra entry with id `qwen4-think-high` gives you a deeper-reasoning variant with identical sampling parameters — no proxy or engine changes needed.
 
 **Understanding the token budgets.** The backend runs a 128K window; keep each entry's `maxInputTokens + maxOutputTokens` slightly under it. As in the Ollama guide, "slightly less" is literal and intentional — prompt results vary in size, and growing past the exact buffer limit truncates output or triggers "request body too big" errors, wasting a perfectly good answer. Note the per-preset split: no-thinking requests need little output room (6K) so they can afford a huge input window (122K); the thinking preset reserves more for output (32K) because hidden reasoning consumes completion tokens. If you lowered `CTX` in the launcher, scale both configs down to match.
 
 **Recommendation from the benchmarks:** use `qwen4-nothink` for routine edits and log triage (it tied on quality with thinking and runs ~160 tok/s); reserve `qwen4-think` for hard, multi-step problems.
 
 The same URL logic applies to Cline ("OpenAI Compatible" provider): `http://localhost:8085/v1` locally, `http://<host-ip>:8085/v1` remotely, with `PROXY_PASSWORD` as the API key and preset IDs as the model ID.
+
+## Optional: Adding vision (image input)
+
+> **Status: not enabled by default.** The setup above is text + tools only. RustingStrata 1.8.x supports image input for Qwen4-35B-A3B, and enabling it is a download + launcher-flag change — no engine or proxy rewrite. This section captures the plan so it can be picked up later.
+
+Qwen4-35B-A3B shares its vision projector (`qwen3vl_merger` family, projection_dim 2560) with Qwen3.8-Flash-Next. The engine needs one extra file — the **mmproj projector GGUF** — and the `serve` endpoint then accepts OpenAI `image_url` content parts (base64 data URLs or public http(s) URLs) and Anthropic `image` blocks.
+
+### What it takes
+
+1. **Download the projector** (~1–2 GB) from the same Unsloth repo as the model shards:
+
+   ```bash
+   hf download unsloth/Qwen4-35B-A3B-GGUF \
+       --include "mmproj-F16.gguf" \
+       --local-dir models
+   ```
+
+2. **Launch the engine with the projector.** Add `--mmproj` to the `rustingstrata serve` invocation in the launcher (or simply place `mmproj*.gguf` next to the model shards — it is auto-detected):
+
+   ```bash
+   rustingstrata serve \
+       --gpu --backend cuda --pin \
+       --model "$MODEL_PATH" \
+       --mmproj models/mmproj-F16.gguf \
+       --addr "127.0.0.1:${BACKEND_PORT}" \
+       --ctx "$CTX" --parallel 1
+   ```
+
+3. **Proxy:** `rustingstrata_proxy.py` forwards request bodies with only targeted mutations (`model`, `stream`, `tools`, presets) — `image_url` content parts pass through unmodified, and the response path is unaffected. Before relying on it, verify image parts survive a proxied request end-to-end and add a couple of integration tests to `test_rustingstrata_proxy.py`.
+
+4. **Client configs:** flip `"vision": true` on the BYOM entries in `utility/byok_qwen4_*.json` once the backend accepts images. Note that whether VS Code BYOM actually *attaches* images to requests for a custom endpoint depends on the client — validate with a direct `curl` (or RustingStrata's own chat page, which has attach/paste built in) before testing the editor path.
+
+### Resource and behavior notes
+
+- **Token cost:** a 1920×1080 screenshot takes ~2,000 input tokens (aspect ratio kept, no downscale). Many images per turn add up against the 128K window — scale `maxInputTokens` down or cap image size with `STRATA_IMAGE_MIN_TOKENS` / `STRATA_IMAGE_MAX_TOKENS` (fewer tokens = cheaper prefill, worse small-text legibility).
+- **VRAM interplay:** the setup already commits nearly all 24 GB to weights + expert cache. When GPU free VRAM is short, the engine temporarily shrinks the MoE expert cache while images encode and restores it afterward — automatic, but the expert hit rate may briefly dip after an image turn. Watch the `expert hit rate` field in `/tmp/rustingstrata.log`.
+- **Encoder speed:** with `--gpu` a 1024×768 image encodes in ~4 s on CUDA (vs ~24 s on CPU); on transient out-of-VRAM the engine falls back to CPU for that image and retries the GPU later.
+- **URL safety:** http(s) image URLs are fetched only from public addresses — loopback/private/link-local/reserved ranges are refused. For a trusted local setup that must fetch from a private address, `STRATA_ALLOW_PRIVATE_IMAGE_URLS=1` disables the check (use with care; it weakens an SSRF guard).
+- **Verification:** `curl` a minimal chat-completions request with a small base64 `image_url` part against the proxy and confirm a description of the image comes back.
+
+Upstream reference: https://github.com/RustingStudio/RustingStrata/blob/main/docs/VISION.md
 
 ## Security analysis and hardening
 
