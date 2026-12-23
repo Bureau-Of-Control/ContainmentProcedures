@@ -8,6 +8,8 @@ cd "$(dirname "$0")"
 
 # ─── RustingStrata environment ────────────────────────────────────────────────
 export STRATA_NO_PAGEOUT=1              # keep mmap'd model weights in page cache (prevents eviction under pressure)
+export STRATA_PLE_TILE=1024             # reduce prefill memory for PLE models (Qwen4 n-gram/Engram table);
+                                        # freed VRAM goes to pinned experts (verified: +276 experts, prefill 1166->758 MB)
 # export STRATA_PRELOAD=0               # disable background preload (enable if RAM is tight)
 # export STRATA_DS_GPU_EXPERTS=24       # cap VRAM budget for weights + expert cache (GB)
 # export STRATA_DS_CPU_SHARE=0          # share of missed experts the CPU takes (0 = all to GPU)
@@ -40,6 +42,12 @@ fi
 STRATA_BIN="${HOME}/.local/bin/rustingstrata"
 [ -x "$STRATA_BIN" ] || STRATA_BIN="$(command -v rustingstrata)"
 
+# Persistent prompt cache (RustingStrata 1.8.3+): KV/recurrent prefix states
+# survive engine and container restarts, so a big system prompt (~84K tokens
+# for VS Code BYOM) stops re-prefilling from scratch on every restart.
+PROMPT_CACHE_DIR="${HOME}/Code/LocalLLM/prompt_cache"
+mkdir -p "$PROMPT_CACHE_DIR"
+
 "$STRATA_BIN" serve \
     --gpu --backend cuda \
     --pin \
@@ -47,6 +55,7 @@ STRATA_BIN="${HOME}/.local/bin/rustingstrata"
     --addr "127.0.0.1:${BACKEND_PORT}" \
     --ctx "$CTX" \
     --parallel 1 \
+    --prompt-cache "$PROMPT_CACHE_DIR" \
     > /tmp/rustingstrata.log 2>&1 &
 
 STRATA_PID=$!

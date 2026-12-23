@@ -4,7 +4,8 @@
 Covers every scenario that was previously debugged by hand:
   - Model rewrite & preset directives (-think, -nothink, -think-<level>, --default-preset)
   - Full preset parameter injection (temperature, top_p, top_k, penalties, effort)
-  - Effort-level suffix overrides reasoning_effort only (e.g. -think-high -> "high")
+  - Effort-level suffix overrides reasoning_effort only (e.g. -think-high -> "high");
+    levels: none/off/low/medium/high/xhigh/max, passed through verbatim (no mapping)
   - Windows tool filtering (strip powershell/cmd/win32; drop empty tools + dangling tool_choice)
   - Forced-streaming reassembly (stream=false → true upstream; SSE → single chat.completion JSON)
   - Streaming passthrough (line-by-line flush)
@@ -365,10 +366,25 @@ class PresetDirectiveTests(unittest.TestCase):
             rustingstrata_proxy.preset_directive("qwen4-think-none"), ("think", "none"))
         self.assertEqual(
             rustingstrata_proxy.preset_directive("qwen4-think-max"), ("think", "max"))
+        # 1.8.5+ additions: off (alias of none) and xhigh (between high and max)
+        self.assertEqual(
+            rustingstrata_proxy.preset_directive("qwen4-think-off"), ("think", "off"))
+        self.assertEqual(
+            rustingstrata_proxy.preset_directive("qwen4-think-xhigh"), ("think", "xhigh"))
 
     def test_nothink_with_effort_levels(self):
         self.assertEqual(
             rustingstrata_proxy.preset_directive("qwen4-nothink-high"), ("nothink", "high"))
+        self.assertEqual(
+            rustingstrata_proxy.preset_directive("qwen4-nothink-xhigh"), ("nothink", "xhigh"))
+
+    def test_valid_efforts_tuple(self):
+        """VALID_EFFORTS must cover everything the directive regex accepts."""
+        for e in ("none", "off", "low", "medium", "high", "xhigh", "max"):
+            self.assertIn(e, rustingstrata_proxy.VALID_EFFORTS)
+            self.assertEqual(
+                rustingstrata_proxy.preset_directive(f"qwen4-think-{e}"),
+                ("think", e))
 
     def test_underscore_variant(self):
         self.assertEqual(
@@ -418,7 +434,8 @@ class PresetDirectiveTests(unittest.TestCase):
 
     def test_nothink_preset_params(self):
         p = rustingstrata_proxy.PRESETS["nothink"]
-        self.assertEqual(p["reasoning_effort"], "none")
+        # 1.8.5+ canonical form for "no reasoning" is "off" ("none" also works)
+        self.assertEqual(p["reasoning_effort"], "off")
         self.assertEqual(p["temperature"], 0.7)
         self.assertEqual(p["top_p"], 0.80)
         self.assertEqual(p["top_k"], 20)
@@ -595,7 +612,7 @@ class ModelRewriteTests(ProxyIntegrationBase):
 
         fwd_payload = json.loads(self.fake.last_request()["body"])
         self.assertEqual(fwd_payload["model"], "test-model")
-        self.assertEqual(fwd_payload.get("reasoning_effort"), "none")
+        self.assertEqual(fwd_payload.get("reasoning_effort"), "off")
         self.assertEqual(fwd_payload.get("temperature"), 0.7)
         self.assertEqual(fwd_payload.get("top_p"), 0.80)
         self.assertEqual(fwd_payload.get("top_k"), 20)
@@ -623,8 +640,8 @@ class ModelRewriteTests(ProxyIntegrationBase):
         self.assertEqual(status, 200)
 
         fwd_payload = json.loads(self.fake.last_request()["body"])
-        # Default preset is "nothink" → reasoning_effort=none
-        self.assertEqual(fwd_payload.get("reasoning_effort"), "none")
+        # Default preset is "nothink" → reasoning_effort=off
+        self.assertEqual(fwd_payload.get("reasoning_effort"), "off")
         self.assertEqual(fwd_payload.get("temperature"), 0.7)
 
     def test_preset_overrides_client_values(self):
@@ -674,6 +691,33 @@ class ModelRewriteTests(ProxyIntegrationBase):
         self.assertEqual(fwd_payload.get("reasoning_effort"), "low")
         self.assertEqual(fwd_payload.get("temperature"), 1.0)
         self.assertEqual(fwd_payload.get("top_p"), 0.95)
+
+    def test_think_xhigh_overrides_effort_only(self):
+        """-think-xhigh applies the think preset but with reasoning_effort=xhigh."""
+        self._start_proxy()
+        body = json.dumps({"model": "qwen4-think-xhigh", "messages": []}).encode()
+        status, _, _ = http_post(f"{self.proxy_url}/v1/chat/completions", body)
+        self.assertEqual(status, 200)
+
+        fwd_payload = json.loads(self.fake.last_request()["body"])
+        self.assertEqual(fwd_payload.get("reasoning_effort"), "xhigh")
+        self.assertEqual(fwd_payload.get("temperature"), 1.0)
+        self.assertEqual(fwd_payload.get("top_p"), 0.95)
+
+    def test_effort_passed_through_unmapped(self):
+        """Effort values reach the backend verbatim (no proxy-side remapping).
+
+        RustingStrata 1.8.5+ honors off/none/low/medium/high/xhigh/max itself;
+        the proxy must not translate them (an earlier none->off / medium->low
+        mapping silently downgraded think-medium to low).
+        """
+        self._start_proxy()
+        for level in ("medium", "xhigh", "max", "off"):
+            body = json.dumps({"model": f"qwen4-think-{level}", "messages": []}).encode()
+            status, _, _ = http_post(f"{self.proxy_url}/v1/chat/completions", body)
+            self.assertEqual(status, 200)
+            fwd_payload = json.loads(self.fake.last_request()["body"])
+            self.assertEqual(fwd_payload.get("reasoning_effort"), level)
 
     def test_effort_override_beats_default_preset(self):
         """Explicit effort in ID wins over --default-preset's reasoning_effort."""

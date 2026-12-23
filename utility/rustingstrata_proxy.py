@@ -86,6 +86,9 @@ import urllib.error
 # The model ID directive in VS Code BYOM maps directly to the key name.
 PRESETS: dict[str, dict] = {
     "think": {
+        # RustingStrata 1.8.5+ vocabulary: off/low/medium/high/xhigh/max
+        # (its /v1/models advertises off/low/high/xhigh, but medium/max are
+        # also honored; "none" is an accepted alias for "off").
         "reasoning_effort": "medium",
         "temperature": 1.0,
         "top_p": 0.95,
@@ -94,7 +97,7 @@ PRESETS: dict[str, dict] = {
         "repetition_penalty": 1.0,
     },
     "nothink": {
-        "reasoning_effort": "none",
+        "reasoning_effort": "off",
         "temperature": 0.7,
         "top_p": 0.80,
         "top_k": 20,
@@ -183,14 +186,16 @@ WINDOWS_TOOL_PATTERNS = re.compile(
 #   qwen4-think-low      -> "think" preset with reasoning_effort "low"
 PRESET_DIRECTIVE = re.compile(
     r"[-_](" + "|".join(re.escape(k) for k in PRESETS) + r")"
-    r"(?:[-_](none|low|medium|high|max))?$",
+    r"(?:[-_](none|off|low|medium|high|xhigh|max))?$",
     re.IGNORECASE,
 )
 
 VALID_PRESETS = tuple(PRESETS.keys())
 
 # Reasoning-effort levels accepted as a trailing directive on a preset name.
-VALID_EFFORTS = ("none", "low", "medium", "high", "max")
+# RustingStrata 1.8.5+ honors: off/none (no reasoning), low, medium, high,
+# xhigh, max (increasing depth). Values are passed through as-is.
+VALID_EFFORTS = ("none", "off", "low", "medium", "high", "xhigh", "max")
 
 DEFAULT_AUTH_USER = "proxy"
 
