@@ -20,7 +20,13 @@ payloads so they never enter the model context (Linux-only environments).
 Web UI (stdlib only, black console theme):
     http://localhost:<port>/_log     live log viewer (polls every 2s)
     http://localhost:<port>/_status  GPU (nvidia-smi) + loaded models
-                                     (ollama ps), auto-refreshes every 5s
+                                     (ollama ps), auto-refreshes every 5s,
+                                     plus a "Shut down setup" button
+    POST /_shutdown (or the status-page button)
+                                     clean shutdown of the whole setup:
+                                     SIGTERM the Ollama backend, wait for
+                                     it to exit, then stop the proxy
+                                     (releases all VRAM)
 
 Usage:
     python3 ollama_proxy.py --model qwen3-coder \
@@ -57,6 +63,7 @@ import threading
 import time
 import traceback
 import uuid
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import urllib.request
 import urllib.error
@@ -664,6 +671,122 @@ def _ollama_ps():
     return {"available": True, "models": models}
 
 
+# --- Clean shutdown ----------------------------------------------------------
+# POST /_shutdown (Basic-auth protected like the rest of the web UI): cleanly
+# stop the whole setup — send SIGTERM to the Ollama backend process, wait for
+# it to exit (polling the backend's /api/version), then abort in-flight
+# upstreams and shut the proxy down. The backend PID is discovered via the
+# listening socket on the backend port (/proc/net/tcp), so no process-group or
+# parent-PID assumptions are needed — this also works when the proxy was
+# started by a launcher script.
+
+BACKEND_SHUTDOWN_TIMEOUT = float(
+    os.environ.get("PROXY_SHUTDOWN_TIMEOUT", "60"))  # seconds to wait for the backend to exit
+
+
+def _listener_pids_on_port(port):
+    """PIDs of processes with a LISTEN socket bound to this host's port."""
+    hex_port = f"{port:04X}"
+    pids = set()
+
+    def _collect(path):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                next(f, None)  # header line
+                for line in f:
+                    parts = line.split()
+                    if len(parts) < 10 or parts[3] != "0A":
+                        continue  # 0A = TCP_LISTEN
+                    local = parts[1]
+                    inode = parts[9]
+                    if not local.endswith(":" + hex_port):
+                        continue
+                    try:
+                        with os.scandir("/proc") as scan:
+                            for ent in scan:
+                                if not ent.name.isdigit():
+                                    continue
+                                try:
+                                    for fd in os.listdir(f"/proc/{ent.name}/fd"):
+                                        try:
+                                            if os.readlink(f"/proc/{ent.name}/fd/{fd}") == f"socket:[{inode}]":
+                                                pids.add(int(ent.name))
+                                                return
+                                        except OSError:
+                                            continue
+                                except OSError:
+                                    continue
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+
+    _collect("/proc/net/tcp")
+    _collect("/proc/net/tcp6")
+    return pids
+
+
+def _backend_up(timeout=2.0):
+    """True when the backend still answers /api/version."""
+    try:
+        req = urllib.request.Request(f"{RewriteProxyHandler.ollama_url}/api/version", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp.read()
+        return True
+    except Exception:
+        return False
+
+
+def _kill_backend():
+    """SIGTERM the process(es) listening on the backend port.
+
+    Returns the sorted list of PIDs signalled (empty if none found).
+    """
+    try:
+        port = int(urllib.parse.urlsplit(RewriteProxyHandler.ollama_url).port or 80)
+    except ValueError:
+        port = 0
+    pids = sorted(_listener_pids_on_port(port)) if port else []
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError as e:
+            _log(f"could not SIGTERM backend pid {pid}: {e}")
+    return pids
+
+
+def _wait_backend_exit(timeout=BACKEND_SHUTDOWN_TIMEOUT):
+    """Poll until the backend stops answering; True if it went away."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not _backend_up(timeout=2.0):
+            return True
+        time.sleep(1.0)
+    return False
+
+
+def _shutdown_setup(reason):
+    """Cleanly stop the whole setup: SIGTERM the backend, wait for it to
+    exit, then abort in-flight upstreams and shut the proxy down."""
+    _log(f"clean shutdown requested ({reason}) — sending SIGTERM to backend "
+         f"{RewriteProxyHandler.ollama_url}")
+    pids = _kill_backend()
+    if pids:
+        _log(f"SIGTERM sent to backend pid(s): {', '.join(map(str, pids))}; "
+             f"waiting up to {BACKEND_SHUTDOWN_TIMEOUT:.0f}s for it to exit")
+    else:
+        _log("no backend listener found on the backend port — is it running?")
+    if _wait_backend_exit():
+        _log("backend has exited — releasing proxy resources")
+    else:
+        _log(f"WARNING: backend did not exit within {BACKEND_SHUTDOWN_TIMEOUT:.0f}s — "
+             f"shutting the proxy down anyway")
+    abort_all_upstreams("clean shutdown")
+    hook = RewriteProxyHandler.shutdown_server
+    if hook:
+        threading.Thread(target=hook, daemon=True).start()
+
+
 # --- HTML pages (self-contained, black console theme) -----------------------
 
 _LOG_PAGE_HTML = """<!DOCTYPE html>
@@ -747,6 +870,11 @@ _STATUS_PAGE_HTML = """<!DOCTYPE html>
   .bar > i { display:block; height:100%; background:#3fb950; }
   .bar > i.hot { background:#ff7b72; }
   #stamp { color:#6e7f8f; font-size:12px; margin-left:auto; }
+  #sdwrap { display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin:6px 0 4px; }
+  #shutdownBtn { background:#3d1418; color:#ff7b72; border:1px solid #6e2b31; border-radius:6px; padding:8px 18px; font:inherit; font-size:13px; cursor:pointer; }
+  #shutdownBtn:hover { background:#582026; }
+  #shutdownBtn:disabled { opacity:.5; cursor:default; }
+  #sdMsg { font-size:12px; color:#ffa657; }
 </style></head>
 <body>
 <header>
@@ -754,6 +882,11 @@ _STATUS_PAGE_HTML = """<!DOCTYPE html>
   <span id="stamp"></span>
   <a href="/_log">/_log</a>
 </header>
+
+<div id="sdwrap">
+  <button id="shutdownBtn" onclick="shutdownSetup()">⏻ Shut down setup</button>
+  <span id="sdMsg" class="dim">SIGTERMs the Ollama backend, waits for it to exit, then stops the proxy. Releases all VRAM.</span>
+</div>
 
 <h2>Runtime state (<a href="/_health">/_health</a>)</h2>
 <div id="runtime"><span class="dim">loading…</span></div>
@@ -851,6 +984,23 @@ async function load() {
 }
 load();
 setInterval(load, 5000);
+
+async function shutdownSetup() {
+  const btn = document.getElementById('shutdownBtn');
+  const msg = document.getElementById('sdMsg');
+  if (!confirm('Shut down the whole setup? Ollama will be stopped (VRAM released) and the proxy will exit afterwards. All in-flight requests are aborted.')) return;
+  btn.disabled = true;
+  msg.textContent = 'shutting down…';
+  try {
+    const r = await fetch('/_shutdown', { method: 'POST' });
+    const j = await r.json();
+    if (!j.ok) throw new Error(j.error || 'bad response');
+    msg.textContent = 'shutdown started — this page will go offline shortly';
+  } catch (e) {
+    btn.disabled = false;
+    msg.textContent = 'shutdown failed: ' + e.message;
+  }
+}
 </script>
 </body></html>
 """
@@ -868,10 +1018,11 @@ class RewriteProxyHandler(BaseHTTPRequestHandler):
     # An empty password disables authentication entirely.
     password = ""
     auth_user = DEFAULT_AUTH_USER
+    shutdown_server = None  # set in main(): server.shutdown
 
     # Web UI paths that use HTTP Basic auth (browser pop-up) rather than the
     # shared-secret API key used by proxied upstream calls.
-    _WEB_UI_PATHS = {"/_log", "/_log/tail", "/_status", "/_status/data"}
+    _WEB_UI_PATHS = {"/_log", "/_log/tail", "/_status", "/_status/data", "/_shutdown"}
 
     # Generous I/O buffers for the client-facing socket (default wbufsize is
     # 0 = unbuffered, one syscall per line). A larger write buffer batches
@@ -1118,10 +1269,10 @@ class RewriteProxyHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
-    def _send_json(self, obj):
+    def _send_json(self, obj, status=200):
         body = json.dumps(obj).encode("utf-8")
         try:
-            self.send_response(200)
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
             for k, v in self._cors_headers().items():
                 self.send_header(k, v)
@@ -1518,15 +1669,29 @@ class RewriteProxyHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         # --- Authentication gate (only active when --password was set). ---
-        # /_abort is a control/web endpoint → HTTP Basic auth; proxied calls → API key.
+        # /_abort and /_shutdown are control/web endpoints → HTTP Basic auth;
+        # proxied calls → API key.
         if not self._auth_enabled():
             pass  # no password configured — allow everything through unchanged
-        elif self.path.rstrip("/") == "/_abort":
+        elif self.path.rstrip("/") in ("/_abort", "/_shutdown"):
             if not self._check_basic_auth():
                 return
         else:
             if not self._check_api_key():
                 return
+
+        # --- Control endpoint: cleanly shut down the whole setup. ---
+        if self.path.rstrip("/") == "/_shutdown":
+            self._send_json({
+                "ok": True,
+                "message": "clean shutdown started — backend will be "
+                           "SIGTERMed, then the proxy exits",
+            })
+            _log(f"{self.address_string()} - clean shutdown requested via web UI")
+            threading.Thread(target=_shutdown_setup,
+                             args=("web UI POST /_shutdown",),
+                             daemon=True).start()
+            return
 
         # --- Control endpoint: abort all in-flight upstream requests. ---
         if self.path.rstrip("/") == "/_abort":
@@ -2141,6 +2306,8 @@ def main():
 
     signal.signal(signal.SIGTERM, _handle_shutdown)
     signal.signal(signal.SIGINT, _handle_shutdown)
+    # Expose server.shutdown to the /_shutdown control endpoint.
+    RewriteProxyHandler.shutdown_server = server.shutdown
     # Timestamp the banner so restarts are easy to find in the log; the
     # indented sub-lines below are continuations of this line.
     print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Ollama VS Code BYOM proxy "

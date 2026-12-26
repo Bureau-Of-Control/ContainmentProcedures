@@ -15,6 +15,7 @@ Covers every scenario that was previously debugged by hand:
   - Kill-and-respawn (worker dies before any data → re-issue succeeds)
   - Auto-recovery fail-streak + /_health shape
   - /_abort returns aborted count
+  - /_shutdown clean shutdown (SIGTERM backend, wait, proxy exits; auth + button)
   - Chunked TE → 411; invalid Content-Length → 400
   - GET passthrough (/api/tags); non-JSON body forwarded untouched
   - Permanent 4xx from upstream forwarded with real status (no retry)
@@ -1550,6 +1551,189 @@ class AbortEndpointTests(ProxyIntegrationBase):
         self.assertGreaterEqual(result.get("aborted", 0), 1)
 
         t.join(timeout=5)
+
+
+# ===================================================================
+# 13b. INTEGRATION — /_shutdown control endpoint (clean shutdown)
+# ===================================================================
+
+def _wait_port_closed(port: int, timeout: float = 15.0) -> bool:
+    """True once nothing listens on port anymore (connect refused)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(0.5)
+            if s.connect_ex(("127.0.0.1", port)) != 0:
+                return True
+        time.sleep(0.25)
+    return False
+
+
+def _spawn_backend_subprocess(port: int) -> subprocess.Popen:
+    """A tiny real backend process bound to `port` that exits on SIGTERM.
+
+    Used by the shutdown tests so the proxy's SIGTERM + exit-wait sequence
+    is exercised end-to-end (a real OS process, not a thread).
+    """
+    code = (
+        "import http.server,signal,sys\n"
+        "signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\n"
+        f"http.server.HTTPServer(('127.0.0.1',{port}),"
+        "http.server.SimpleHTTPRequestHandler).serve_forever()\n"
+    )
+    return subprocess.Popen([sys.executable, "-c", code],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+
+
+class ListenerPidTests(unittest.TestCase):
+    """Unit tests for the /proc/net/tcp-based listener discovery."""
+
+    def test_finds_listener_pid_on_port(self):
+        # Bind a socket in-process and verify the discovery finds our PID.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            s.listen(1)
+            port = s.getsockname()[1]
+            pids = ollama_proxy._listener_pids_on_port(port)
+        self.assertIn(os.getpid(), pids)
+
+    def test_no_listener_returns_empty(self):
+        port = get_free_port()
+        pids = ollama_proxy._listener_pids_on_port(port)
+        self.assertEqual(pids, set())
+
+
+class ShutdownUnitTests(unittest.TestCase):
+    """_shutdown_setup must abort in-flight upstreams and call the hook."""
+
+    def setUp(self):
+        self._saved_hook = ollama_proxy.RewriteProxyHandler.shutdown_server
+        self._saved_url = ollama_proxy.RewriteProxyHandler.ollama_url
+
+    def tearDown(self):
+        ollama_proxy.RewriteProxyHandler.shutdown_server = self._saved_hook
+        ollama_proxy.RewriteProxyHandler.ollama_url = self._saved_url
+
+    def test_shutdown_setup_calls_hook_and_aborts(self):
+        called = threading.Event()
+
+        def hook():
+            called.set()
+
+        ollama_proxy.RewriteProxyHandler.shutdown_server = hook
+        # Point at a dead port so _kill_backend finds no listener and
+        # _backend_up fails fast; the wait loop times out quickly.
+        ollama_proxy.RewriteProxyHandler.ollama_url = (
+            f"http://127.0.0.1:{get_free_port()}")
+        saved_timeout = ollama_proxy.BACKEND_SHUTDOWN_TIMEOUT
+        ollama_proxy.BACKEND_SHUTDOWN_TIMEOUT = 0.3
+        try:
+            ollama_proxy._shutdown_setup("unit test")
+            self.assertTrue(called.wait(timeout=5),
+                            "shutdown_server hook was never called")
+        finally:
+            ollama_proxy.BACKEND_SHUTDOWN_TIMEOUT = saved_timeout
+
+
+class ShutdownEndpointTests(ProxyIntegrationBase):
+    """POST /_shutdown cleanly stops the proxy and SIGTERMs the backend.
+
+    The 'backend' is a real subprocess (python http.server) so that the
+    proxy's SIGTERM + exit-wait sequence is exercised end-to-end.
+    """
+
+    def _start_proxy_with_real_backend(self, extra_env=None, extra_args=None):
+        """Stop the in-process fake, free its port, spawn a real backend
+        subprocess on it, and point the proxy at that."""
+        backend_port = self.fake.port
+        self.fake.stop()
+        self.backend = _spawn_backend_subprocess(backend_port)
+        self.addCleanup(lambda: self.backend.poll() is None and self.backend.kill())
+        # Wait for the subprocess to actually bind the port.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(0.5)
+                if s.connect_ex(("127.0.0.1", backend_port)) == 0:
+                    break
+            time.sleep(0.2)
+        self.extra_env = {"PROXY_SHUTDOWN_TIMEOUT": "3"}
+        if extra_env:
+            self.extra_env.update(extra_env)
+        if extra_args:
+            self.extra_args = extra_args
+        return self._start_proxy()
+
+    def test_shutdown_stops_proxy_and_signals_backend(self):
+        self._start_proxy_with_real_backend()
+        backend = self.backend
+
+        status, _, resp_body = http_post(f"{self.proxy_url}/_shutdown", b"{}", timeout=10)
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(resp_body).get("ok"))
+
+        # Backend must be SIGTERMed and exit promptly.
+        deadline = time.monotonic() + 15
+        while backend.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertIsNotNone(backend.poll(), "backend process survived /_shutdown")
+
+        # Proxy must exit on its own (no external terminate needed).
+        try:
+            self._proxy.proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            self._proxy.proc.kill()
+            self.fail("proxy did not exit after /_shutdown")
+
+        log = self._proxy.read_log()
+        self.assertIn("clean shutdown requested", log)
+        self.assertIn("SIGTERM sent to backend pid", log)
+        self.assertIn("backend has exited", log)
+
+    def test_proxy_port_released_after_shutdown(self):
+        self._start_proxy_with_real_backend()
+        port = self.proxy_port
+
+        http_post(f"{self.proxy_url}/_shutdown", b"{}", timeout=10)
+        self._proxy.proc.wait(timeout=20)
+        self.assertTrue(_wait_port_closed(port, timeout=10),
+                        "proxy port still accepting connections after shutdown")
+
+    def test_shutdown_requires_post(self):
+        """GET /_shutdown falls through to backend passthrough (no shutdown);
+        POST is the only trigger. The proxy must stay up after a GET."""
+        self._start_proxy()
+        http_get(f"{self.proxy_url}/_shutdown")
+        alive, _, _ = http_get(f"{self.proxy_url}/_health")
+        self.assertEqual(alive, 200)
+        self.assertIsNone(self._proxy.proc.poll(),
+                          "proxy must not exit on GET /_shutdown")
+
+    def test_shutdown_requires_basic_auth(self):
+        self._start_proxy_with_real_backend(
+            extra_args=["--password", "s3cr3t"])
+        status_noauth, _, _ = http_post(f"{self.proxy_url}/_shutdown")
+        self.assertEqual(status_noauth, 401)
+
+        status_bad, _, _ = http_post(
+            f"{self.proxy_url}/_shutdown",
+            headers={"Authorization": _basic("proxy", "wrong")})
+        self.assertEqual(status_bad, 401)
+
+        status_ok, _, body = http_post(
+            f"{self.proxy_url}/_shutdown",
+            headers={"Authorization": _basic("proxy", "s3cr3t")})
+        self.assertEqual(status_ok, 200)
+        self.assertTrue(json.loads(body).get("ok"))
+        self._proxy.proc.wait(timeout=20)
+
+    def test_status_page_contains_shutdown_button(self):
+        self._start_proxy()
+        status, _, body = http_get(f"{self.proxy_url}/_status")
+        self.assertEqual(status, 200)
+        self.assertIn(b"shutdownBtn", body)
+        self.assertIn(b"/_shutdown", body)
 
 
 # ===================================================================

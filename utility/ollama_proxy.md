@@ -251,6 +251,7 @@ Two safety properties:
 |---------|--------|
 | `GET /_health` | Proxy liveness probe — does **not** touch Ollama, so it works even when the upstream is wedged. Returns JSON: `{"status":"ok","active_upstreams":N,"fail_streak":M,"recovery_threshold":K,"uptime_s":U}` (process uptime in whole seconds). Handy for monitoring or auto-restart scripts. The same dict is embedded verbatim into `/_status/data`, built by one shared function (`_health_payload`) so the two endpoints can never drift apart. |
 | `POST /_abort` | Closes **all** in-flight upstream connections → Ollama aborts its generation(s) and frees the slot immediately. Returns how many were closed. |
+| `POST /_shutdown` | Clean shutdown of the whole setup: SIGTERMs the Ollama server (PID discovered via the listening socket on the backend port, `/proc/net/tcp`), waits up to `PROXY_SHUTDOWN_TIMEOUT` s (default 60) for it to exit, then aborts in-flight upstreams and stops the proxy — releasing all VRAM. Returns `{"ok":true}` immediately. Basic-auth protected when `--password` is set (like the rest of the web UI); the same action is available as a button on the `/_status` page. |
 | Graceful shutdown | On SIGTERM/SIGINT, actively closes every in-flight upstream (frees the slot) then shuts down the server. Second Ctrl-C kills hard. |
 | Per-request log | Each request gets an 8-hex `rid`; logs show the request identity (path, requested→target model, stream flag, tool count), header/queue-wait time, and total time. Example: `[2026-09-04 10:15:02] [proxy] a3f1c9e2 /v1/chat/completions requested='qwen3-coder-think-high' -> target='qwen3-coder' stream=True tools=3` … `[2026-09-04 10:15:02] [proxy] a3f1c9e2 headers in 0.3s (status=200)` … `[2026-09-04 10:17:11] [proxy] a3f1c9e2 done in 128.5s`. Every log line is prefixed with a `YYYY-MM-DD HH:MM:SS` timestamp for easy correlation across interleaved requests. |
 | Crash tracebacks | `sys.excepthook` + a tee'd stdout/stderr write full tracebacks to the log file, flushed immediately so they survive a crash. |
@@ -266,6 +267,8 @@ Two self-contained HTML pages (inline CSS/JS, no external assets) served by the 
   - **Proxy configuration** — the CLI parameters the proxy was started with: raw `argv` (with any `--password` value shown as `REDACTED`) plus the parsed values in effect (`model`, `port`, `ollama_url`, `default_effort`, `filter_windows_tools`, `log_file`, and — when auth is on — booleans for whether a password is set and which Basic-auth user).
   - **GPU** — per-GPU name, temperature, power draw, memory usage from `nvidia-smi --query-gpu=...` (memory shown as a bar; red above 85 %). If `nvidia-smi` is missing/fails, an error line is shown instead.
   - **Loaded models** — full output of `ollama ps` (NAME, ID, SIZE, PROCESSOR, CONTEXT, RUNNER, UNTIL), with wrapped continuation lines folded back into the last column.
+
+The `/_status` page also carries a **"⏻ Shut down setup"** button (after a confirm dialog): it POSTs `/_shutdown`, which SIGTERMs the Ollama server, waits for it to exit, and then stops the proxy — a one-click way to tear the whole setup down and release the VRAM without hunting for PIDs.
 
 Both pages auto-refresh (`/_status` every 5 s) and cross-link to each other. Data endpoints are plain JSON: `GET /_log/tail?lines=N`, `GET /_status/data`. Everything is stdlib only — GPU/model data comes from shelling out via `subprocess`; a missing CLI degrades gracefully to an `"available": false` + error message in the JSON rather than crashing the page.
 
@@ -286,6 +289,7 @@ All have sane defaults; set them in the environment before starting the proxy.
 | `PROXY_BUSY_RETRY_INTERVAL` | `30` | Seconds between patient-retry attempts while waiting for the slot to free. |
 | `PROXY_REASONING_FLUSH_INTERVAL` | `5` | Max seconds of continuous reasoning before forcing a flush → one "Thought for Xs" card per window in VS Code. Catches n-gram recursion loops early. Bump higher (e.g. 30) for fewer/larger cards; set with CHARS both to `0` for pure passthrough. See [Reasoning chunk coalescing](#reasoning-chunk-coalescing-vs-code-thinking-card-fix). |
 | `PROXY_REASONING_FLUSH_CHARS` | `1000` | Max chars accumulated before forcing a mid-thinking flush (whichever of time/size comes first). Size-based safety valve so fast token cadence can't outrun the time window. Set with INTERVAL both to `0` for pure passthrough. |
+| `PROXY_SHUTDOWN_TIMEOUT` | `60` | Seconds `POST /_shutdown` waits for the Ollama server to exit after sending it SIGTERM before shutting the proxy down anyway. |
 
 ## Suggested Ollama environment
 

@@ -304,7 +304,7 @@ What the proxy (`rustingstrata_proxy.py`, stdlib-only Python 3) does:
 4. **Optionally strips Windows-native tools** (`--filter-windows-tools`) so a Linux-sandboxed model never sees PowerShell tool definitions.
 5. **Optional shared-secret authentication** (`--password`, `--auth-user`) — this is the knob that makes LAN exposure from an external sandboxed dev environment acceptable; see Phase 10.
 
-It also duplicates all logs (including crash tracebacks) to `--log-file`, and serves live monitoring web UIs at `/_log` (log viewer) and `/_status` (GPU + process info) on the same port, protected by HTTP Basic auth when a password is set.
+It also duplicates all logs (including crash tracebacks) to `--log-file`, and serves live monitoring web UIs at `/_log` (log viewer) and `/_status` (GPU + process info) on the same port, protected by HTTP Basic auth when a password is set. The `/_status` page has a **"Shut down setup"** button (`POST /_shutdown`) that cleanly stops RustingStrata *and* the proxy in one click, releasing all VRAM.
 
 Full proxy documentation lives in [`rustingstrata_proxy.md`](utility/rustingstrata_proxy.md).
 

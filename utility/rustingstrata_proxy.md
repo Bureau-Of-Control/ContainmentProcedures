@@ -357,6 +357,7 @@ Two safety properties:
 |---------|--------|
 | `GET /_health` | Proxy liveness probe — does **not** touch RustingStrata, so it works even when the upstream is wedged. Returns JSON: `{"status":"ok","active_upstreams":N,"fail_streak":M,"recovery_threshold":K,"uptime_s":U}` (process uptime in whole seconds). Handy for monitoring or auto-restart scripts. The same dict is embedded verbatim into `/_status/data`, built by one shared function (`_health_payload`) so the two endpoints can never drift apart. |
 | `POST /_abort` | Closes **all** in-flight upstream connections → RustingStrata aborts its generation(s) and frees the slot immediately. Returns how many were closed. |
+| `POST /_shutdown` | Clean shutdown of the whole setup: SIGTERMs the RustingStrata backend (PID discovered via the listening socket on the backend port, `/proc/net/tcp`), waits up to `PROXY_SHUTDOWN_TIMEOUT` s (default 60) for it to exit, then aborts in-flight upstreams and stops the proxy — releasing all VRAM. Returns `{"ok":true}` immediately. Basic-auth protected when `--password` is set (like the rest of the web UI); the same action is available as a button on the `/_status` page. |
 | Graceful shutdown | On SIGTERM/SIGINT, actively closes every in-flight upstream (frees the slot) then shuts down the server. Second Ctrl-C kills hard. |
 | Per-request log | Each request gets an 8-hex `rid`; logs show the request identity (path, requested→target model, preset applied, stream flag, tool count), header/queue-wait time, and total time. Example: `[2026-12-11 10:15:02] [proxy] a3f1c9e2 /v1/chat/completions requested='qwen4-think' -> target='qwen4-35b-a3b' preset='think' stream=True tools=3` … `[2026-12-11 10:15:02] [proxy] a3f1c9e2 headers in 0.3s (status=200)` … `[2026-12-11 10:17:11] [proxy] a3f1c9e2 done in 128.5s`. Every log line is prefixed with a `YYYY-MM-DD HH:MM:SS` timestamp for easy correlation across interleaved requests. |
 | Crash tracebacks | `sys.excepthook` + a tee'd stdout/stderr write full tracebacks to the log file, flushed immediately so they survive a crash. |
@@ -393,6 +394,11 @@ proxy itself — black console theme with colored output lines:
     server via `GET /v1/models`; shows "connected" + model list on success, or
     the error message on failure.
 
+The `/_status` page also carries a **"⏻ Shut down setup"** button (after a
+confirm dialog): it POSTs `/_shutdown`, which SIGTERMs the RustingStrata
+backend, waits for it to exit, and then stops the proxy — a one-click way to
+tear the whole setup down and release the VRAM without hunting for PIDs.
+
 Both pages auto-refresh (`/_status` every 5 s) and cross-link to each other.
 Data endpoints are plain JSON: `GET /_log/tail?lines=N`, `GET /_status/data`.
 Everything is stdlib only — GPU/backend data comes from shelling out via
@@ -417,6 +423,7 @@ All have sane defaults; set them in the environment before starting the proxy.
 | `PROXY_BUSY_RETRY_INTERVAL` | `30` | Seconds between patient-retry attempts while waiting for the slot to free. |
 | `PROXY_REASONING_FLUSH_INTERVAL` | `5` | Max seconds of continuous reasoning before forcing a flush → one "Thought for Xs" card per window in VS Code. Catches n-gram recursion loops early. Bump higher (e.g. 30) for fewer/larger cards; set with CHARS both to `0` for pure passthrough. See [Reasoning chunk coalescing](#reasoning-chunk-coalescing-vs-code-thinking-card-fix). |
 | `PROXY_REASONING_FLUSH_CHARS` | `1000` | Max chars accumulated before forcing a mid-thinking flush (whichever of time/size comes first). Size-based safety valve so fast token cadence can't outrun the time window. Set with INTERVAL both to `0` for pure passthrough. |
+| `PROXY_SHUTDOWN_TIMEOUT` | `60` | Seconds `POST /_shutdown` waits for the RustingStrata backend to exit after sending it SIGTERM before shutting the proxy down anyway. |
 
 ## Suggested RustingStrata environment
 
